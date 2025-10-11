@@ -1,0 +1,16 @@
+# Python 3.10+ recommended
+torch>=2.8
+transformers>=4.43
+accelerate>=0.33
+pandas>=2.1
+numpy>=1.26
+tqdm>=4.66
+captum>=0.7
+huggingface_hub>=0.23
+tokenizers>=0.15
+sentencepiece>=0.1.99
+scikit-learn>=1.2
+fancy-einsum>=0.0.3
+einops>=0.6
+circuitsvis
+bitsandbytes
