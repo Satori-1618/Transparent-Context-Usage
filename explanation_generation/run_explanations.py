@@ -24,23 +24,34 @@ Output (per instance type)
 """
 
 from __future__ import annotations
-import argparse, json, math, random, tempfile, shutil
+import argparse, hashlib, json, math, os, random, tempfile, shutil
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import pandas as pd
 import torch
 from pandas.errors import EmptyDataError
 from tqdm import tqdm
 from transformers import AutoTokenizer, AutoModelForCausalLM
-from captum.attr import (
-    FeatureAblation,
-    LLMAttribution,
-    LLMGradientAttribution,
-    LayerIntegratedGradients,
-    TextTokenInput,
-)
+try:
+    from captum.attr import (
+        FeatureAblation,
+        LLMAttribution,
+        LLMGradientAttribution,
+        LayerIntegratedGradients,
+        TextTokenInput,
+    )
+except ImportError:  # Allow schema/resume helpers to be used without Captum installed.
+    FeatureAblation = None
+    LLMAttribution = None
+    LLMGradientAttribution = None
+    LayerIntegratedGradients = None
+    TextTokenInput = None
+
+
+EXPLANATION_SCHEMA_VERSION = 2
+TOKENIZATION_ADD_SPECIAL_TOKENS = True
 
 
 PROMPT_TPL: Dict[str, callable] = {
@@ -73,6 +84,123 @@ def build_prompt(dataset: str, row: pd.Series) -> str:
 
 def get_answer(row: pd.Series) -> str:
     return row["New Predicted Answer"] if "New Predicted Answer" in row else row["Predicted Answer"]
+
+
+def prompt_sha256(prompt: str) -> str:
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
+def build_explanation_record(
+    *,
+    source_index: int,
+    row: pd.Series,
+    dataset: str,
+    instance: str,
+    model_id: str,
+    method: str,
+    prompt: str,
+    tokens: List[str],
+    scores: List[float],
+) -> Dict[str, Any]:
+    """Build a self-identifying attribution record.
+
+    ``generated_token`` is retained for consumers of the original schema.  New
+    consumers should use ``generated_answer`` and join records to source rows by
+    ``source_index`` while validating ``row_id`` and ``prompt_sha256``.
+    """
+    generated_answer = str(get_answer(row))
+    row_id = row.get("row_id", source_index)
+    if pd.isna(row_id):
+        row_id = source_index
+    return {
+        "schema_version": EXPLANATION_SCHEMA_VERSION,
+        "source_index": int(source_index),
+        "row_id": str(row_id),
+        "dataset": dataset,
+        "instance": instance,
+        "model_id": model_id,
+        "method": method,
+        "prompt": prompt,
+        "prompt_sha256": prompt_sha256(prompt),
+        "generated_answer": generated_answer,
+        "generated_token": generated_answer,
+        "tokenization": {
+            "add_special_tokens": TOKENIZATION_ADD_SPECIAL_TOKENS,
+        },
+        "token_attributions": build_token_scores(tokens, scores),
+    }
+
+
+def _record_answer(record: Dict[str, Any]) -> Optional[str]:
+    answer = record.get("generated_answer", record.get("generated_token"))
+    return None if answer is None else str(answer)
+
+
+def completed_source_indices(
+    existing: Sequence[Dict[str, Any]],
+    dataset: str,
+    source_rows: Sequence[Dict[str, Any]],
+) -> Set[int]:
+    """Return source rows already represented in a result file.
+
+    Version-2 records are validated against their source prompt and row id.
+    Legacy records are supported only when ``(prompt, generated answer)`` maps
+    to exactly one source row.  This avoids treating result-list position as
+    source position, which is incorrect when MI rows were skipped.
+    """
+    expected: List[Tuple[str, str, str]] = []
+    legacy_candidates: Dict[Tuple[str, str], List[int]] = {}
+    for source_index, row_dict in enumerate(source_rows):
+        row = pd.Series(row_dict)
+        prompt = build_prompt(dataset, row)
+        answer = str(get_answer(row))
+        row_id = row.get("row_id", source_index)
+        if pd.isna(row_id):
+            row_id = source_index
+        expected.append((prompt, answer, str(row_id)))
+        legacy_candidates.setdefault((prompt, answer), []).append(source_index)
+
+    completed: Set[int] = set()
+    for record in existing:
+        if "source_index" in record:
+            try:
+                source_index = int(record["source_index"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid source_index in explanation record: {record.get('source_index')!r}") from exc
+
+            # A lower cap may leave valid records outside this run's source slice.
+            if source_index < 0:
+                raise ValueError(f"Negative source_index in explanation record: {source_index}")
+            if source_index >= len(expected):
+                continue
+
+            prompt, answer, row_id = expected[source_index]
+            if record.get("prompt") != prompt:
+                raise ValueError(f"Prompt mismatch for existing source_index={source_index}")
+            if "row_id" in record and str(record["row_id"]) != row_id:
+                raise ValueError(f"row_id mismatch for existing source_index={source_index}")
+            if "prompt_sha256" in record and record["prompt_sha256"] != prompt_sha256(prompt):
+                raise ValueError(f"prompt_sha256 mismatch for existing source_index={source_index}")
+            record_answer = _record_answer(record)
+            if record_answer is not None and record_answer != answer:
+                raise ValueError(f"generated_answer mismatch for existing source_index={source_index}")
+            completed.add(source_index)
+            continue
+
+        answer = _record_answer(record)
+        prompt = record.get("prompt")
+        if answer is None or prompt is None:
+            continue
+        candidates = legacy_candidates.get((str(prompt), answer), [])
+        if len(candidates) == 1:
+            completed.add(candidates[0])
+        elif len(candidates) > 1:
+            raise ValueError(
+                "Ambiguous legacy explanation record: (prompt, generated answer) "
+                f"matches source indices {candidates}"
+            )
+
+    return completed
 
 
 def _normalize(stem: str) -> str:
@@ -152,7 +280,40 @@ def pick_dtype_for_device(dev: str):
     return torch.float32
 
 
+def _mps_available() -> bool:
+    mps = getattr(torch.backends, "mps", None)
+    return bool(mps is not None and mps.is_available())
+
+
+def resolve_devices(requested: str) -> List[str]:
+    """Resolve an explicit CLI device request to the model-pool devices."""
+    if requested == "auto":
+        if torch.cuda.device_count() > 0:
+            requested = "cuda"
+        elif _mps_available():
+            requested = "mps"
+        else:
+            requested = "cpu"
+
+    if requested == "cuda":
+        count = torch.cuda.device_count()
+        if count <= 0:
+            raise RuntimeError("CUDA requested but no CUDA device is available")
+        return [f"cuda:{idx}" for idx in range(count)]
+    if requested == "mps":
+        if not _mps_available():
+            raise RuntimeError("MPS requested but no MPS device is available")
+        # Some unsupported MPS operators can safely fall back during this pilot.
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+        return ["mps"]
+    if requested == "cpu":
+        return ["cpu"]
+    raise ValueError(f"Unsupported device request: {requested!r}")
+
+
 def _attrib_scores_abl_or_grad(method: str, prompt: str, model, tokenizer, llm_attr, **extra) -> List[float]:
+    if TextTokenInput is None:
+        raise RuntimeError("Captum is required for abl/grad explanations; install requirements.txt")
     inp = TextTokenInput(prompt, tokenizer, skip_tokens=[1])
     if method == "grad":
         attr = llm_attr.attribute(inp, **extra)
@@ -162,7 +323,11 @@ def _attrib_scores_abl_or_grad(method: str, prompt: str, model, tokenizer, llm_a
 
 def _attrib_attn(prompt: str, model, tokenizer) -> List[float]:
     device = next(model.parameters()).device
-    enc = tokenizer(prompt, return_tensors="pt").to(device)
+    enc = tokenizer(
+        prompt,
+        return_tensors="pt",
+        add_special_tokens=TOKENIZATION_ADD_SPECIAL_TOKENS,
+    ).to(device)
     with torch.no_grad():
         with eager_attention():
             out = model.generate(
@@ -188,7 +353,11 @@ def _attrib_attn(prompt: str, model, tokenizer) -> List[float]:
 
 def _attrib_layer_head(prompt: str, model, tokenizer, layer_idx: int, head_idx: int) -> List[float]:
     device = next(model.parameters()).device
-    enc = tokenizer(prompt, return_tensors="pt").to(device)
+    enc = tokenizer(
+        prompt,
+        return_tensors="pt",
+        add_special_tokens=TOKENIZATION_ADD_SPECIAL_TOKENS,
+    ).to(device)
     with torch.no_grad():
         with eager_attention():
             out = model.generate(
@@ -277,24 +446,20 @@ def grad_params_for(device: str) -> dict:
     else:
         return dict(n_steps=10, internal_batch_size=1)
 
-def init_gpu_pool(model_id: str, tokenizer, method: str):
-
-    if torch.cuda.device_count() == 0:
-        dev = "cpu"
-        try:
-            m = AutoModelForCausalLM.from_pretrained(
-                model_id, trust_remote_code=True, torch_dtype=torch.float32, attn_implementation="eager"
-            )
-        except TypeError:
-            m = AutoModelForCausalLM.from_pretrained(model_id, trust_remote_code=True, torch_dtype=torch.float32)
-            if hasattr(m.config, "attn_implementation"):
-                m.config.attn_implementation = "eager"
-        m = m.eval()
-        return {dev: m}, {dev: None}
+def init_gpu_pool(
+    model_id: str,
+    tokenizer,
+    method: str,
+    devices: Optional[Sequence[str]] = None,
+):
+    """Load one model per requested device (name retained for API compatibility)."""
+    if devices is None:
+        devices = resolve_devices("auto")
+    if method in {"abl", "grad"} and FeatureAblation is None:
+        raise RuntimeError("Captum is required for abl/grad explanations; install requirements.txt")
 
     models, attrs = {}, {}
-    for idx in range(torch.cuda.device_count()):
-        dev = f"cuda:{idx}"
+    for dev in devices:
         dtype = pick_dtype_for_device(dev)
         try:
             m = AutoModelForCausalLM.from_pretrained(
@@ -325,7 +490,7 @@ def cli() -> argparse.Namespace:
     ap.add_argument("--data-root", default="./data", help="Root with <dataset>_results_* folders")
     ap.add_argument("--base-dataset", default="", help="optional base tag (fold/version)")
     ap.add_argument("--max-instance-number", type=int, default=2000)
-    ap.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
+    ap.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="auto")
     ap.add_argument("--seed", type=int, default=42)
     return ap.parse_args()
 
@@ -387,17 +552,10 @@ def main() -> None:
             print(f"[info] capping {inst} to {cap}")
 
     # Tokenizer + model pool
+    devices = resolve_devices(args.device)
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     tok.pad_token = tok.pad_token or tok.eos_token
-    devices = []
-    if args.device == "cuda" and torch.cuda.device_count() > 0:
-        devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())]
-    elif args.device in ("auto",) and torch.cuda.device_count() > 0:
-        devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())]
-    else:
-        devices = ["cpu"]
-
-    models, attrs = init_gpu_pool(args.model, tok, args.method)
+    models, attrs = init_gpu_pool(args.model, tok, args.method, devices=devices)
     cycle_devs = [*models.keys()]
 
     out_root = folder / args.method
@@ -407,33 +565,43 @@ def main() -> None:
     for inst, df in frames.items():
         latest = _latest_result_file(out_root, inst, alias)
         existing = _parse_existing_json(latest)
-        done = len(existing)
         target = min(len(df), cap)
-        if done >= target:
-            print(f"[skip] {inst}: already have {done}/{target}")
+        source_rows = df.iloc[:target].to_dict(orient="records")
+        completed = completed_source_indices(existing, args.dataset, source_rows)
+        pending = [
+            (source_index, row_dict)
+            for source_index, row_dict in enumerate(source_rows)
+            if source_index not in completed
+        ]
+        if not pending:
+            print(f"[skip] {inst}: already have {len(completed)}/{target} source rows")
             continue
 
-        df_rem = df.iloc[done:target].reset_index(drop=True)
-        print(f"▶ {inst}: {done} → {target} (need {len(df_rem)})")
+        print(f"▶ {inst}: have {len(completed)}/{target} source rows (need {len(pending)})")
 
         results: List[Dict] = []
-        for idx, row in enumerate(tqdm(df_rem.itertuples(index=False), total=len(df_rem), desc=inst)):
-
-            dev = cycle_devs[(done + idx) % len(cycle_devs)]
+        for source_index, row_dict in tqdm(pending, total=len(pending), desc=inst):
+            row = pd.Series(row_dict)
+            dev = cycle_devs[source_index % len(cycle_devs)]
             mdl, llm_attr = models[dev], attrs[dev]
 
-            prompt = build_prompt(args.dataset, pd.Series(row._asdict()))
-            tokens = tok.convert_ids_to_tokens(tok(prompt, return_tensors="pt").input_ids[0])
+            prompt = build_prompt(args.dataset, row)
+            encoded = tok(
+                prompt,
+                return_tensors="pt",
+                add_special_tokens=TOKENIZATION_ADD_SPECIAL_TOKENS,
+            )
+            tokens = tok.convert_ids_to_tokens(encoded.input_ids[0])
 
             if args.method == "mi":
                 heads = mi_heads.get(inst)
-                use_head = heads and (done + idx) < len(heads) and pd.notna(heads[done + idx])
+                use_head = heads and source_index < len(heads) and pd.notna(heads[source_index])
                 if not use_head:
 
                     if dev.startswith("cuda"):
                         torch.cuda.empty_cache()
                     continue
-                L, H = parse_head_info(heads[done + idx])
+                L, H = parse_head_info(heads[source_index])
                 scores = _attrib_layer_head(prompt, mdl, tok, L, H)
 
             elif args.method == "attn":
@@ -445,14 +613,25 @@ def main() -> None:
             else:  # 'abl'
                 scores = _attrib_scores_abl_or_grad("abl", prompt, mdl, tok, llm_attr)
 
-            results.append({
-                "prompt": prompt,
-                "generated_token": get_answer(pd.Series(row._asdict())),
-                "token_attributions": build_token_scores(tokens, scores),
-            })
+            results.append(
+                build_explanation_record(
+                    source_index=source_index,
+                    row=row,
+                    dataset=args.dataset,
+                    instance=inst,
+                    model_id=args.model,
+                    method=args.method,
+                    prompt=prompt,
+                    tokens=tokens,
+                    scores=scores,
+                )
+            )
             if dev.startswith("cuda"):
                 torch.cuda.empty_cache()
 
+        if not results:
+            print(f"[warn] {inst}: no new records produced; existing results left unchanged")
+            continue
 
         merged = existing + results
         with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".json") as tmp:
@@ -460,11 +639,10 @@ def main() -> None:
             tmp_path = Path(tmp.name)
 
         final_path = _build_result_fname(out_root, inst, len(merged), alias)
-        shutil.move(tmp_path, final_path)
-
-        if latest:
+        if latest and latest != final_path:
             backup = latest.with_suffix(".bak")
             shutil.move(latest, backup)
+        shutil.move(tmp_path, final_path)
 
         print(f"✅ {inst}: wrote {len(results)} (total {len(merged)}) → {final_path.name}")
 

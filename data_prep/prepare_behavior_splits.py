@@ -11,7 +11,7 @@ Scenarios:
 """
 
 from __future__ import annotations
-import argparse, re, unicodedata
+import argparse, os, re, unicodedata
 from pathlib import Path
 from typing import Dict, List, Optional
 import pandas as pd
@@ -140,6 +140,32 @@ def _pick_dtype(device: str):
             return torch.float16
     return torch.float32
 
+
+def _mps_available() -> bool:
+    mps = getattr(torch.backends, "mps", None)
+    return bool(mps is not None and mps.is_available())
+
+
+def resolve_device(requested: str) -> str:
+    """Resolve and validate the requested generation device."""
+    if requested == "auto":
+        if torch.cuda.is_available():
+            requested = "cuda"
+        elif _mps_available():
+            requested = "mps"
+        else:
+            requested = "cpu"
+
+    if requested == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but no CUDA device is available")
+    if requested == "mps" and not _mps_available():
+        raise RuntimeError("MPS requested but no MPS device is available")
+    if requested not in {"cuda", "mps", "cpu"}:
+        raise ValueError(f"Unsupported device request: {requested!r}")
+    if requested == "mps":
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+    return requested
+
 @torch.inference_mode()
 def _generate(tokenizer, model, prompt: str, device: str, max_new_tokens: int) -> str:
     enc = tokenizer(prompt, return_tensors="pt").to(device)
@@ -229,16 +255,17 @@ def main():
     ap.add_argument("--scenarios", nargs="+", default=SCENARIOS)
     ap.add_argument("--also-swap", action="store_true",
                     help="Also compute swap variants (double_conflicting_swap, irrelevant_swap) with fresh generation.")
-    ap.add_argument("--device", choices=["cuda","cpu"], default="cuda")
+    ap.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="cuda")
     ap.add_argument("--max-new-tokens", type=int, default=20)
     ap.add_argument("--limit-rows", type=int, default=0)
     ap.add_argument("--cache-dir", type=Path, default=Path(".hf_cache"))
     args = ap.parse_args()
 
+    device = resolve_device(args.device)
     tok = AutoTokenizer.from_pretrained(args.gen_model_id, trust_remote_code=True)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    dtype = _pick_dtype(args.device)
+    dtype = _pick_dtype(device)
     try:
         mdl = AutoModelForCausalLM.from_pretrained(
             args.gen_model_id, trust_remote_code=True, torch_dtype=dtype, attn_implementation="eager"
@@ -247,7 +274,7 @@ def main():
         mdl = AutoModelForCausalLM.from_pretrained(args.gen_model_id, trust_remote_code=True, torch_dtype=dtype)
         if hasattr(mdl.config, "attn_implementation"):
             mdl.config.attn_implementation = "eager"
-    mdl = mdl.to(args.device).eval()
+    mdl = mdl.to(device).eval()
 
     model_alias = _alias(args.gen_model_id)
 
@@ -257,7 +284,7 @@ def main():
             src = _load_source(dataset, scenario, args.cache_dir)
             if args.limit_rows > 0:
                 src = src.head(args.limit_rows).copy()
-            groups = _run_one(src, scenario, tok, mdl, args.device, args.max_new_tokens)
+            groups = _run_one(src, scenario, tok, mdl, device, args.max_new_tokens)
             out_dir = Path(OUT_DIR_TPL[scenario].format(model=model_alias))
             _write_groups(groups, scenario, out_dir, aliases=True)
             kept = sum(len(df) for df in groups.values())
@@ -270,7 +297,7 @@ def main():
                 orig_prompt_fn = PROMPT[scenario]
                 try:
                     PROMPT[scenario] = PROMPT_SWAP[scenario]
-                    groups_sw = _run_one(swapped, scenario, tok, mdl, args.device, args.max_new_tokens)
+                    groups_sw = _run_one(swapped, scenario, tok, mdl, device, args.max_new_tokens)
                 finally:
                     PROMPT[scenario] = orig_prompt_fn  # restore no matter what
 
