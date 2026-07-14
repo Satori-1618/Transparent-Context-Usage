@@ -1,0 +1,11 @@
+License scope and provenance
+============================
+
+The adjacent MIT License applies to all original extension files under
+``causal_evaluation/``. It does not purport to license unrelated files inherited
+from the upstream Transparent-Context-Usage repository or third-party material
+that may be added later with its own notice.
+
+The activation-patching design and initial experimental implementation were
+adapted from AoM_CPT commit 1dc727d3b71420ea1af6ab1fb4dade90b8a1a749,
+copyright (c) 2026 Felix Borck.

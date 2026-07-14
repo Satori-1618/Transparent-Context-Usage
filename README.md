@@ -119,15 +119,16 @@ python -m data_prep.prepare_behavior_splits \
 python -m mi_heads.generate_heads \
   --model EleutherAI/pythia-6.9b \
   --dataset double_conflicting \
+  --base-dataset conflictqa \
   --data-root ./data \
-  --device cuda \
-  --topk 10 --batch-size 2
+  --device cuda
 
 # 3) Generate explanations 
 # e.g., for mi method
 python -m explanation_generation.run_explanations \
   --model EleutherAI/pythia-6.9b \
   --dataset double_conflicting \
+  --base-dataset conflictqa \
   --method mi \
   --data-root ./data
 
@@ -135,6 +136,7 @@ python -m explanation_generation.run_explanations \
 python -m explanation_generation.run_explanations \
   --model EleutherAI/pythia-6.9b \
   --dataset conflicting \
+  --base-dataset conflictqa \
   --method grad \
   --data-root ./data
 
@@ -143,18 +145,39 @@ python -m explanation_generation.run_explanations \
 python -m explanation_evaluation.single_metric \
   --dataset conflicting --method grad \
   --model EleutherAI/pythia-6.9b \
-  --segment context --metric rank_at_k --k 5
+  --segment context --metric rank_at_k --k 5 \
+  --base_dataset conflictqa
 
 #   – MI (bits):
 python -m explanation_evaluation.mi_single \
   --dataset double_conflicting --method grad \
-  --model EleutherAI/pythia-6.9b --topk 10 --output mi
+  --model EleutherAI/pythia-6.9b --topk 10 --output mi \
+  --base_dataset conflictqa
 
 #   – MDL (bits/example):
 python -m mdl_probe_evaluation.mdl_single \
   --dataset double_conflicting --method grad \
-  --model EleutherAI/pythia-6.9b --topk 10 --output bits
+  --model EleutherAI/pythia-6.9b --topk 10 --output bits \
+  --base_dataset conflictqa
 ```
+
+## Optional causal highlight evaluation
+
+The `causal_evaluation` package adds a review-gated activation-patching test for
+RQ3 highlight failures. It compares donor-to-receiver patches at the highlighted
+word with causally exposed, token-width/lexical-class-matched non-highlight
+controls, while using the
+gold span as a positive anchor and a receiver-to-receiver self-patch as a sham.
+The confirmatory control shares the same gold occurrence and prefix-divergence
+exposure, with the nearest eligible distance inside a predeclared two-token
+caliper; every distance gap is reported.
+Approved evidence requires pinned first-token `mi`/MechLight explanations;
+legacy or ATTN artifacts remain available only for explicitly exploratory runs.
+The blinded review sheet is case-hash bound, and any run using pending cases or
+weakened validity settings is labelled `EXPLORATORY` rather than `PASS`.
+
+See [`docs/causal_highlight_evaluation.md`](docs/causal_highlight_evaluation.md)
+for case construction, MPS commands, validity gates and interpretation limits.
 
 ## Credits & Citation
 
@@ -177,4 +200,3 @@ We build on:
 Captum (https://github.com/meta-pytorch/captum)
 
 TransformerLens (https://github.com/TransformerLensOrg/TransformerLens)
-

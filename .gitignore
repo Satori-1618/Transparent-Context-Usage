@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.DS_Store
+
+# Generated benchmark and causal-evaluation artifacts.
+data/
+results/
+.hf_cache/

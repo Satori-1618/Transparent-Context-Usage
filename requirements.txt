@@ -12,5 +12,6 @@ sentencepiece>=0.1.99
 scikit-learn>=1.2
 fancy-einsum>=0.0.3
 einops>=0.6
+transformer-lens>=2.17,<3
 circuitsvis
 bitsandbytes

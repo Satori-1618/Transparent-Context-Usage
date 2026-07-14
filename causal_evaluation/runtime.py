@@ -7,7 +7,9 @@ Copyright (c) 2026 Felix Borck.  Retain this notice with substantial copies.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import torch
@@ -64,6 +66,8 @@ def resolve_device(device: str | torch.device = "auto") -> torch.device:
         raise RuntimeError("MPS was requested but is not available")
     if requested.type not in {"cpu", "cuda", "mps"}:
         raise ValueError("causal patching requires a single cpu, cuda, or mps device")
+    if requested.type == "mps":
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     return requested
 
 
@@ -113,7 +117,25 @@ def _effective_revision(obj: object) -> str | None:
         return str(value)
     init_kwargs = getattr(obj, "init_kwargs", None)
     if isinstance(init_kwargs, dict):
-        revision = init_kwargs.get("revision") or init_kwargs.get("_commit_hash")
+        revision = init_kwargs.get("_commit_hash")
+        if revision:
+            return str(revision)
+        snapshots: set[str] = set()
+        for value in init_kwargs.values():
+            if not isinstance(value, str):
+                continue
+            parts = Path(value).parts
+            for index, part in enumerate(parts[:-1]):
+                candidate = parts[index + 1]
+                if (
+                    part == "snapshots"
+                    and len(candidate) == 40
+                    and all(char in "0123456789abcdef" for char in candidate.lower())
+                ):
+                    snapshots.add(candidate.lower())
+        if len(snapshots) == 1:
+            return next(iter(snapshots))
+        revision = init_kwargs.get("revision")
         if revision:
             return str(revision)
     return None

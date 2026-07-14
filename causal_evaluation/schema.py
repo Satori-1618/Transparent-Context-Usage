@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
@@ -21,6 +22,16 @@ CATEGORIES = (
     "generic",
     "question_focus",
     "other",
+)
+CONFIRMATORY_ATTRIBUTION_METHOD = "mi"
+CONFIRMATORY_EXPLANATION_SCHEMA_VERSION = 3
+CONFIRMATORY_HEAD_SELECTION = "mechlight_contrastive_direct_logit_eq13"
+CONFIRMATORY_HEAD_SELECTION_OBJECTIVE = "first_candidate_token_logit_difference"
+CONFIRMATORY_CONTROL_DISTANCE_CALIPER = 2
+CONFIRMATORY_PROTOCOL_VERSION = "causal_highlight_patch_v2"
+CONFIRMATORY_CONTROL_RULE = (
+    "same_width_region_lexical_class_same_gold_occurrence_same_gold_side_"
+    "equal_prefix_divergence_nearest_distance_with_declared_caliper"
 )
 Category = Literal[
     "nearby_descriptor_entity",
@@ -73,6 +84,544 @@ class CausalHighlightCase:
     provenance: Mapping[str, Any]
     metadata: Mapping[str, Any] = field(default_factory=dict)
     schema_version: str = SCHEMA_VERSION
+
+
+def _is_commit_sha(value: Any) -> bool:
+    text = str(value or "").strip().lower()
+    return len(text) == 40 and all(character in "0123456789abcdef" for character in text)
+
+
+def _is_sha256(value: Any) -> bool:
+    text = str(value or "").strip().lower()
+    return len(text) == 64 and all(character in "0123456789abcdef" for character in text)
+
+
+def _span_token_distance(
+    left_indices: Sequence[int],
+    right_indices: Sequence[int],
+) -> int:
+    if not left_indices or not right_indices:
+        raise ValueError("token spans must be non-empty")
+    return min(
+        abs(int(left) - int(right))
+        for left in left_indices
+        for right in right_indices
+    )
+
+
+def _span_side(
+    site_indices: Sequence[int],
+    gold_indices: Sequence[int],
+) -> str:
+    if max(site_indices) < min(gold_indices):
+        return "before"
+    if min(site_indices) > max(gold_indices):
+        return "after"
+    return "overlap"
+
+
+def confirmatory_contract_issues(case: CausalHighlightCase) -> tuple[str, ...]:
+    """Return reasons an approved case is not confirmatory-ready.
+
+    Pending cases intentionally need not satisfy this contract: they can still
+    support an explicitly labelled engineering smoke test.  Approval, however,
+    is reserved for first-token MechLight explanations built from one immutable
+    model/tokenizer chain.
+    """
+
+    issues: list[str] = []
+    provenance = case.provenance
+    explanation = provenance.get("explanation", {})
+    if not isinstance(explanation, Mapping):
+        explanation = {}
+    target = explanation.get("target", {})
+    if not isinstance(target, Mapping):
+        target = {}
+    highlight_review = case.annotation.get("highlight", {})
+    control_review = case.annotation.get("control", {})
+    if not isinstance(highlight_review, Mapping):
+        highlight_review = {}
+    if not isinstance(control_review, Mapping):
+        control_review = {}
+    if len(case.controls) != 1:
+        issues.append("confirmatory cases must contain exactly one reviewed control")
+    elif len(case.controls[0].receiver_indices) != len(
+        case.sites["highlight"].receiver_indices
+    ):
+        issues.append("highlight and control must have equal token width")
+    for review_name, review in (
+        ("highlight", highlight_review),
+        ("control", control_review),
+    ):
+        for review_field in ("distance_to_gold", "nearest_gold_occurrence"):
+            value = review.get(review_field)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                issues.append(
+                    f"annotation.{review_name}.{review_field} must be an integer >= 0"
+                )
+    for review_name, review, site in (
+        ("highlight", highlight_review, case.sites["highlight"]),
+        (
+            "control",
+            control_review,
+            case.controls[0] if case.controls else None,
+        ),
+    ):
+        if site is None:
+            continue
+        raw_indices = review.get("token_indices")
+        if (
+            not isinstance(raw_indices, list)
+            or any(isinstance(index, bool) or not isinstance(index, int) for index in raw_indices)
+            or tuple(raw_indices) != tuple(site.receiver_indices)
+        ):
+            issues.append(
+                f"annotation.{review_name}.token_indices must match the frozen site"
+            )
+        if str(review.get("text", "")) != str(site.receiver_text):
+            issues.append(
+                f"annotation.{review_name}.text must match the frozen site text"
+            )
+    highlight_region = str(highlight_review.get("region", "")).strip()
+    control_region = str(control_review.get("region", "")).strip()
+    if not highlight_region or control_region != highlight_region:
+        issues.append("highlight and control must have the same non-empty prompt region")
+    highlight_class = str(highlight_review.get("lexical_class", "")).strip()
+    control_class = str(control_review.get("lexical_class", "")).strip()
+    if not highlight_class or control_class != highlight_class:
+        issues.append("highlight and control must have the same non-empty lexical class")
+    if highlight_review.get("nearest_gold_occurrence") != control_review.get(
+        "nearest_gold_occurrence"
+    ):
+        issues.append("highlight and control must match the same gold occurrence")
+    gold_occurrence = provenance.get("gold_occurrence")
+    if (
+        isinstance(gold_occurrence, bool)
+        or not isinstance(gold_occurrence, int)
+        or gold_occurrence < 0
+    ):
+        issues.append("provenance.gold_occurrence must be an integer >= 0")
+    elif gold_occurrence != highlight_review.get("nearest_gold_occurrence"):
+        issues.append("provenance.gold_occurrence must match the highlighted occurrence")
+    if case.controls:
+        actual_highlight_distance = _span_token_distance(
+            case.sites["highlight"].receiver_indices,
+            case.sites["gold"].receiver_indices,
+        )
+        actual_control_distance = _span_token_distance(
+            case.controls[0].receiver_indices,
+            case.sites["gold"].receiver_indices,
+        )
+        if highlight_review.get("distance_to_gold") != actual_highlight_distance:
+            issues.append(
+                "annotation.highlight.distance_to_gold must match the frozen token spans"
+            )
+        if control_review.get("distance_to_gold") != actual_control_distance:
+            issues.append(
+                "annotation.control.distance_to_gold must match the frozen token spans"
+            )
+        if (
+            abs(actual_highlight_distance - actual_control_distance)
+            > CONFIRMATORY_CONTROL_DISTANCE_CALIPER
+        ):
+            issues.append(
+                "highlight/control distance gap exceeds the confirmatory caliper"
+            )
+        actual_highlight_side = _span_side(
+            case.sites["highlight"].receiver_indices,
+            case.sites["gold"].receiver_indices,
+        )
+        actual_control_side = _span_side(
+            case.controls[0].receiver_indices,
+            case.sites["gold"].receiver_indices,
+        )
+        if actual_highlight_side not in {"before", "after"}:
+            issues.append("highlight must be disjoint and on one side of the gold span")
+        if actual_control_side != actual_highlight_side:
+            issues.append("highlight and control must be on the same side of the gold span")
+        if highlight_review.get("side_of_gold") != actual_highlight_side:
+            issues.append("annotation.highlight.side_of_gold must match the frozen sites")
+        if control_review.get("side_of_gold") != actual_control_side:
+            issues.append("annotation.control.side_of_gold must match the frozen sites")
+    declared_caliper = provenance.get("max_control_distance_gap")
+    if (
+        isinstance(declared_caliper, bool)
+        or not isinstance(declared_caliper, int)
+        or declared_caliper != CONFIRMATORY_CONTROL_DISTANCE_CALIPER
+    ):
+        issues.append(
+            "provenance.max_control_distance_gap must equal the predeclared "
+            f"confirmatory caliper {CONFIRMATORY_CONTROL_DISTANCE_CALIPER}"
+        )
+
+    if provenance.get("protocol_version") != CONFIRMATORY_PROTOCOL_VERSION:
+        issues.append(
+            f"provenance.protocol_version must be {CONFIRMATORY_PROTOCOL_VERSION!r}"
+        )
+    if provenance.get("control_rule") != CONFIRMATORY_CONTROL_RULE:
+        issues.append("provenance.control_rule does not match the confirmatory rule")
+    if provenance.get("selection_is_effect_blind") is not True:
+        issues.append("provenance.selection_is_effect_blind must be true")
+    if provenance.get("manual_review_required") is not True:
+        issues.append("provenance.manual_review_required must be true")
+    top_k = provenance.get("top_k")
+    if isinstance(top_k, bool) or top_k != 5:
+        issues.append("provenance.top_k must equal the frozen RQ3 cutoff 5")
+    for digest_field in (
+        "behavior_artifact_sha256",
+        "attribution_artifact_sha256",
+    ):
+        if not _is_sha256(provenance.get(digest_field)):
+            issues.append(f"provenance.{digest_field} must be a SHA-256 digest")
+    for name_field in (
+        "behavior_artifact_name",
+        "attribution_artifact_name",
+    ):
+        if not str(provenance.get(name_field, "")).strip():
+            issues.append(f"provenance.{name_field} must be non-empty")
+
+    top_k_indices = provenance.get("top_k_indices")
+    valid_top_k_indices = (
+        isinstance(top_k_indices, list)
+        and len(top_k_indices) == 5
+        and len(set(top_k_indices)) == 5
+        and all(
+            not isinstance(index, bool) and isinstance(index, int) and index >= 0
+            for index in top_k_indices
+        )
+    )
+    if not valid_top_k_indices:
+        issues.append("provenance.top_k_indices must contain five unique token indices")
+        top_k_index_set: set[int] = set()
+    else:
+        top_k_index_set = set(top_k_indices)
+    top_k_attribution = provenance.get("top_k_attribution")
+    valid_top_k_attribution = (
+        valid_top_k_indices
+        and isinstance(top_k_attribution, list)
+        and len(top_k_attribution) == 5
+    )
+    ranked_scores: list[float] = []
+    if valid_top_k_attribution:
+        for rank, entry in enumerate(top_k_attribution, start=1):
+            if not isinstance(entry, Mapping):
+                valid_top_k_attribution = False
+                break
+            score = entry.get("score")
+            if (
+                entry.get("rank") != rank
+                or entry.get("index") != top_k_indices[rank - 1]
+                or not isinstance(entry.get("token"), str)
+                or isinstance(score, bool)
+                or not isinstance(score, (int, float))
+                or not math.isfinite(float(score))
+            ):
+                valid_top_k_attribution = False
+                break
+            ranked_scores.append(float(score))
+        if valid_top_k_attribution and any(
+            left < right for left, right in zip(ranked_scores, ranked_scores[1:])
+        ):
+            valid_top_k_attribution = False
+    if not valid_top_k_attribution:
+        issues.append(
+            "provenance.top_k_attribution must match the five ranked token indices"
+        )
+    highlight_rank = highlight_review.get("rank")
+    target_token_index = highlight_review.get("target_token_index")
+    if (
+        isinstance(highlight_rank, bool)
+        or not isinstance(highlight_rank, int)
+        or not 1 <= highlight_rank <= 5
+    ):
+        issues.append("annotation.highlight.rank must be in [1, 5]")
+    elif valid_top_k_indices and target_token_index != top_k_indices[highlight_rank - 1]:
+        issues.append("highlight target_token_index must match its frozen top-k rank")
+    if (
+        isinstance(target_token_index, bool)
+        or not isinstance(target_token_index, int)
+        or target_token_index not in case.sites["highlight"].receiver_indices
+    ):
+        issues.append("highlight target_token_index must belong to the highlight site")
+    if top_k_index_set.intersection(case.sites["gold"].receiver_indices):
+        issues.append("the frozen top-k must exclude the gold answer site")
+    if case.controls and top_k_index_set.intersection(
+        case.controls[0].receiver_indices
+    ):
+        issues.append("the matched control must be outside the frozen top-k")
+    explanation_rank = explanation.get("target_rank")
+    if explanation_rank != highlight_rank:
+        issues.append("explanation.target_rank must equal annotation.highlight.rank")
+    if (
+        valid_top_k_attribution
+        and isinstance(highlight_rank, int)
+        and not isinstance(highlight_rank, bool)
+        and 1 <= highlight_rank <= 5
+    ):
+        frozen_score = ranked_scores[highlight_rank - 1]
+        for score_name, score in (
+            ("annotation.highlight.score", highlight_review.get("score")),
+            ("explanation.target_score", explanation.get("target_score")),
+        ):
+            if (
+                isinstance(score, bool)
+                or not isinstance(score, (int, float))
+                or not math.isfinite(float(score))
+                or not math.isclose(
+                    float(score), frozen_score, rel_tol=0.0, abs_tol=1e-12
+                )
+            ):
+                issues.append(f"{score_name} must match the frozen top-k score")
+
+    if provenance.get("dataset") != "conflicting":
+        issues.append("provenance.dataset must be 'conflicting'")
+    if provenance.get("instance") != "context":
+        issues.append("provenance.instance must be 'context'")
+    if case.add_special_tokens is not True:
+        issues.append("confirmatory prompt tokenization must add special tokens")
+
+    for label, value in (
+        ("provenance.attribution_method", provenance.get("attribution_method")),
+        ("provenance.explanation.method", explanation.get("method")),
+        ("provenance.explanation.target.attribution_method", target.get("attribution_method")),
+    ):
+        if value != CONFIRMATORY_ATTRIBUTION_METHOD:
+            issues.append(f"{label} must be {CONFIRMATORY_ATTRIBUTION_METHOD!r}")
+    if explanation.get("schema_version") != CONFIRMATORY_EXPLANATION_SCHEMA_VERSION:
+        issues.append(
+            "provenance.explanation.schema_version must be "
+            f"{CONFIRMATORY_EXPLANATION_SCHEMA_VERSION}"
+        )
+    for target_field, expected in (
+        ("objective", "first_generated_token"),
+        ("generation_step", 0),
+        ("query_position", "last_prompt_token"),
+        ("head_selection", CONFIRMATORY_HEAD_SELECTION),
+        ("head_selection_schema_version", 1),
+        ("head_selection_objective", CONFIRMATORY_HEAD_SELECTION_OBJECTIVE),
+        ("head_selection_target_side", "positive"),
+        ("head_selection_prompt_add_special_tokens", True),
+        ("head_selection_candidate_add_special_tokens", False),
+        ("head_selection_candidate_leading_space", True),
+    ):
+        if target.get(target_field) != expected:
+            issues.append(
+                f"provenance.explanation.target.{target_field} must be {expected!r}"
+            )
+
+    for target_field in ("selected_layer", "selected_head", "target_token_id"):
+        value = target.get(target_field)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            issues.append(
+                f"provenance.explanation.target.{target_field} must be an integer >= 0"
+            )
+    head_selection_layers = target.get("head_selection_layers")
+    if (
+        not isinstance(head_selection_layers, list)
+        or not head_selection_layers
+        or any(
+            isinstance(layer, bool) or not isinstance(layer, int) or layer < 0
+            for layer in head_selection_layers
+        )
+        or head_selection_layers != sorted(set(head_selection_layers))
+    ):
+        issues.append(
+            "provenance.explanation.target.head_selection_layers must be a "
+            "non-empty sorted unique integer list"
+        )
+    elif target.get("selected_layer") not in head_selection_layers:
+        issues.append("selected_layer must belong to head_selection_layers")
+    for target_field in (
+        "head_selection_target_token_id",
+        "head_selection_alternative_token_id",
+    ):
+        value = target.get(target_field)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            issues.append(
+                f"provenance.explanation.target.{target_field} must be an integer >= 0"
+            )
+    if target.get("head_selection_target_token_id") != case.receiver_first_token_id:
+        issues.append(
+            "head_selection_target_token_id must equal receiver_first_token_id"
+        )
+    if target.get("head_selection_alternative_token_id") != case.donor_first_token_id:
+        issues.append(
+            "head_selection_alternative_token_id must equal donor_first_token_id"
+        )
+    if target.get("head_selection_alternative_token_id") == target.get(
+        "head_selection_target_token_id"
+    ):
+        issues.append("head-selection target and alternative token ids must differ")
+
+    model_id = str(provenance.get("model_id", "")).strip()
+    if not model_id:
+        issues.append("provenance.model_id must be non-empty")
+    if str(provenance.get("attribution_model_id", "")).strip() != model_id:
+        issues.append("provenance.attribution_model_id must equal provenance.model_id")
+    if str(target.get("head_selection_model_id", "")).strip() != model_id:
+        issues.append(
+            "provenance.explanation.target.head_selection_model_id must equal provenance.model_id"
+        )
+    if str(target.get("head_selection_loader_model_id", "")).strip() != model_id:
+        issues.append(
+            "head_selection_loader_model_id must equal provenance.model_id"
+        )
+    if case.tokenizer_name_or_path != model_id:
+        issues.append("tokenizer_name_or_path must equal provenance.model_id")
+
+    for digest_field in (
+        "head_selection_file_sha256",
+        "head_selection_input_sha256",
+    ):
+        if not _is_sha256(target.get(digest_field)):
+            issues.append(
+                f"provenance.explanation.target.{digest_field} must be a SHA-256 digest"
+            )
+    input_row_count = target.get("head_selection_input_row_count")
+    head_source_index = target.get("head_selection_source_index")
+    if (
+        isinstance(input_row_count, bool)
+        or not isinstance(input_row_count, int)
+        or input_row_count < 1
+    ):
+        issues.append("head_selection_input_row_count must be an integer >= 1")
+    if (
+        isinstance(head_source_index, bool)
+        or not isinstance(head_source_index, int)
+        or head_source_index < 0
+    ):
+        issues.append("head_selection_source_index must be an integer >= 0")
+    else:
+        if head_source_index != provenance.get("source_index"):
+            issues.append("head_selection_source_index must equal provenance.source_index")
+        if isinstance(input_row_count, int) and head_source_index >= input_row_count:
+            issues.append("head_selection_source_index must be within the selector input")
+    receiver_prompt_digest = hashlib.sha256(
+        case.receiver_prompt.encode("utf-8")
+    ).hexdigest()
+    if provenance.get("receiver_prompt_sha256") != receiver_prompt_digest:
+        issues.append("receiver_prompt_sha256 must match the frozen receiver prompt")
+    if target.get("head_selection_prompt_sha256") != receiver_prompt_digest:
+        issues.append("head_selection_prompt_sha256 must match the frozen receiver prompt")
+    donor_prompt_digest = hashlib.sha256(case.donor_prompt.encode("utf-8")).hexdigest()
+    if provenance.get("donor_prompt_sha256") != donor_prompt_digest:
+        issues.append("donor_prompt_sha256 must match the frozen donor prompt")
+
+    dataset_revision_requested = provenance.get("dataset_revision_requested")
+    dataset_revision_effective = provenance.get("dataset_revision_effective")
+    if not str(provenance.get("dataset_repo_id", "")).strip():
+        issues.append("provenance.dataset_repo_id must be non-empty")
+    if not str(provenance.get("base_dataset", "")).strip():
+        issues.append("provenance.base_dataset must be non-empty")
+    if not _is_commit_sha(dataset_revision_requested):
+        issues.append("dataset_revision_requested must be a pinned 40-character commit SHA")
+    if dataset_revision_effective != dataset_revision_requested:
+        issues.append("dataset_revision_effective must equal dataset_revision_requested")
+    if not str(provenance.get("dataset_source_filename", "")).strip():
+        issues.append("provenance.dataset_source_filename must be non-empty")
+    if not _is_sha256(provenance.get("dataset_source_sha256")):
+        issues.append("provenance.dataset_source_sha256 must be a SHA-256 digest")
+
+    revision_fields = {
+        "model_revision_requested": provenance.get("model_revision_requested"),
+        "model_revision_effective": provenance.get("model_revision_effective"),
+        "behavior_model_revision_requested": provenance.get(
+            "behavior_model_revision_requested"
+        ),
+        "behavior_model_revision_effective": provenance.get(
+            "behavior_model_revision_effective"
+        ),
+        "builder_model_revision_requested": provenance.get(
+            "builder_model_revision_requested"
+        ),
+        "tokenizer_revision_requested": provenance.get("tokenizer_revision_requested"),
+        "tokenizer_revision_effective": provenance.get("tokenizer_revision_effective"),
+        "behavior_tokenizer_revision_requested": provenance.get(
+            "behavior_tokenizer_revision_requested"
+        ),
+        "behavior_tokenizer_revision_effective": provenance.get(
+            "behavior_tokenizer_revision_effective"
+        ),
+        "builder_tokenizer_revision_requested": provenance.get(
+            "builder_tokenizer_revision_requested"
+        ),
+        "builder_tokenizer_revision_effective": provenance.get(
+            "builder_tokenizer_revision_effective"
+        ),
+        "head_selection_model_revision_requested": target.get(
+            "head_selection_model_revision_requested"
+        ),
+        "head_selection_model_revision_effective": target.get(
+            "head_selection_model_revision_effective"
+        ),
+        "head_selection_tokenizer_revision_requested": target.get(
+            "head_selection_tokenizer_revision_requested"
+        ),
+        "head_selection_tokenizer_revision_effective": target.get(
+            "head_selection_tokenizer_revision_effective"
+        ),
+    }
+    for revision_field, value in revision_fields.items():
+        if not _is_commit_sha(value):
+            issues.append(
+                f"{revision_field} must be a pinned 40-character commit SHA"
+            )
+
+    model_revision = str(revision_fields["model_revision_requested"] or "").strip()
+    for revision_field in (
+        "model_revision_effective",
+        "behavior_model_revision_requested",
+        "behavior_model_revision_effective",
+        "builder_model_revision_requested",
+        "head_selection_model_revision_requested",
+        "head_selection_model_revision_effective",
+    ):
+        if str(revision_fields[revision_field] or "").strip() != model_revision:
+            issues.append(
+                f"{revision_field} must equal model_revision_requested"
+            )
+
+    tokenizer_revision = str(
+        revision_fields["tokenizer_revision_requested"] or ""
+    ).strip()
+    for revision_field in (
+        "tokenizer_revision_effective",
+        "behavior_tokenizer_revision_requested",
+        "behavior_tokenizer_revision_effective",
+        "builder_tokenizer_revision_requested",
+        "builder_tokenizer_revision_effective",
+        "head_selection_tokenizer_revision_requested",
+        "head_selection_tokenizer_revision_effective",
+    ):
+        if str(revision_fields[revision_field] or "").strip() != tokenizer_revision:
+            issues.append(
+                f"{revision_field} must equal tokenizer_revision_requested"
+            )
+    if str(case.tokenizer_revision or "").strip() != tokenizer_revision:
+        issues.append("case.tokenizer_revision must equal tokenizer_revision_requested")
+
+    if case.annotation.get("status") == "approved":
+        manual_review = provenance.get("manual_review", {})
+        if not isinstance(manual_review, Mapping):
+            manual_review = {}
+        for digest_field in (
+            "pending_case_sha256",
+            "review_surface_sha256",
+            "review_csv_sha256",
+        ):
+            if not _is_sha256(manual_review.get(digest_field)):
+                issues.append(
+                    f"provenance.manual_review.{digest_field} must be a SHA-256 digest"
+                )
+        if _is_sha256(manual_review.get("review_surface_sha256")) and (
+            manual_review.get("review_surface_sha256")
+            != case_review_surface_sha256(case)
+        ):
+            issues.append(
+                "manual review surface hash does not match the approved case"
+            )
+
+    return tuple(issues)
 
 
 def _required(raw: Mapping[str, Any], key: str) -> Any:
@@ -314,6 +863,8 @@ def validate_case(
     _integer(case.donor_first_token_id, name="donor_first_token_id")
     if case.receiver_first_token_id == case.donor_first_token_id:
         raise ValueError("receiver_first_token_id and donor_first_token_id must differ")
+    if not isinstance(case.add_special_tokens, bool):
+        raise ValueError("add_special_tokens must be boolean")
     if set(case.sites) != set(SITE_NAMES):
         raise ValueError(f"sites must be exactly {SITE_NAMES!r}")
     if not case.controls:
@@ -332,6 +883,8 @@ def validate_case(
     highlight = case.sites["highlight"]
     _validate_site(gold, name="sites.gold")
     _validate_site(highlight, name="sites.highlight")
+    if not set(gold.receiver_indices).intersection(divergent):
+        raise ValueError("gold receiver site must contain a donor/receiver divergence")
     if not highlight.whole_word:
         raise ValueError("highlight must be a whole-word site")
     if highlight.prefix_divergence_count <= 0:
@@ -346,6 +899,8 @@ def validate_case(
         _validate_site(control, name=f"controls[{index}]")
         if not control.whole_word:
             raise ValueError(f"controls[{index}] must be a whole-word site")
+        if len(control.receiver_indices) != len(highlight.receiver_indices):
+            raise ValueError(f"controls[{index}] must match highlight token width")
         if control.prefix_divergence_count != highlight.prefix_divergence_count:
             raise ValueError(
                 f"controls[{index}] must match highlight.prefix_divergence_count"
@@ -449,6 +1004,25 @@ def case_sha256(case: CausalHighlightCase | Mapping[str, Any]) -> str:
     parsed = case if isinstance(case, CausalHighlightCase) else parse_case(case)
     payload = json.dumps(
         case_to_dict(parsed), sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def case_review_surface_sha256(
+    case: CausalHighlightCase | Mapping[str, Any],
+) -> str:
+    """Hash the reviewed case while excluding its self-referential review record."""
+
+    parsed = case if isinstance(case, CausalHighlightCase) else parse_case(case)
+    raw = case_to_dict(parsed)
+    provenance = dict(raw["provenance"])
+    provenance.pop("manual_review", None)
+    raw["provenance"] = provenance
+    payload = json.dumps(
+        raw,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 

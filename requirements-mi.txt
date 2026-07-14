@@ -1,0 +1,5 @@
+# Dependencies for pinned MechLight/MI head discovery.
+-r requirements-causal.txt
+transformer-lens>=2.17,<3
+fancy-einsum>=0.0.3
+einops>=0.6

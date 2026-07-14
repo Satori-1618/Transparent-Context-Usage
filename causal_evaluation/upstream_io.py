@@ -1,5 +1,8 @@
 """Read and identity-check upstream behavior and attribution artifacts.
 
+SPDX-License-Identifier: MIT
+Copyright (c) 2026 Felix Borck
+
 The original explanation artifacts were positional.  New records carry a
 ``source_index`` and ``row_id``.  This adapter deliberately never falls back to
 list position: legacy records are joined only when ``(prompt, generated

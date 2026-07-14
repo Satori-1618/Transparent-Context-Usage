@@ -1,4 +1,8 @@
-"""Effect-blind matching of causal control sites."""
+"""Effect-blind matching of causal control sites.
+
+SPDX-License-Identifier: MIT
+Copyright (c) 2026 Felix Borck
+"""
 
 from __future__ import annotations
 
@@ -90,6 +94,7 @@ class WordCandidate:
     lexical_class: str
     distance_to_gold: int
     nearest_gold_occurrence: int
+    side_of_gold: str
     prefix_divergence_count: int
     lag_from_last_divergence: int | None
 
@@ -108,6 +113,13 @@ def make_word_candidate(
     divergences: Sequence[int],
 ) -> WordCandidate:
     distance, occurrence = nearest_gold_distance(word.token_indices, gold_spans)
+    gold_span = gold_spans[occurrence]
+    if max(word.token_indices) < min(gold_span):
+        side = "before"
+    elif min(word.token_indices) > max(gold_span):
+        side = "after"
+    else:
+        side = "overlap"
     count, lag = causal_exposure(word.token_indices, divergences)
     return WordCandidate(
         word=word,
@@ -115,6 +127,7 @@ def make_word_candidate(
         lexical_class=lexical_class(word.text),
         distance_to_gold=distance,
         nearest_gold_occurrence=occurrence,
+        side_of_gold=side,
         prefix_divergence_count=count,
         lag_from_last_divergence=lag,
     )
@@ -166,6 +179,10 @@ def select_matched_control(
             reason = "prefix_divergence_count_mismatch"
         elif candidate.prefix_divergence_count <= 0:
             reason = "no_prior_divergence"
+        elif candidate.nearest_gold_occurrence != highlight.nearest_gold_occurrence:
+            reason = "gold_occurrence_mismatch"
+        elif candidate.side_of_gold != highlight.side_of_gold:
+            reason = "gold_side_mismatch"
         elif abs(candidate.distance_to_gold - highlight.distance_to_gold) > max_distance_gap:
             reason = "control_distance_gap"
         elif any(

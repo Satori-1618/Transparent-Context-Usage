@@ -21,7 +21,14 @@ from .controls import (
     make_word_candidate,
     select_matched_control,
 )
-from .schema import SCHEMA_VERSION, parse_case, token_ids_sha256
+from .schema import (
+    CONFIRMATORY_CONTROL_DISTANCE_CALIPER,
+    CONFIRMATORY_CONTROL_RULE,
+    CONFIRMATORY_PROTOCOL_VERSION,
+    SCHEMA_VERSION,
+    parse_case,
+    token_ids_sha256,
+)
 from .token_alignment import (
     TokenAlignmentError,
     WordSpan,
@@ -164,13 +171,19 @@ def build_causal_highlight_cases(
     tokenizer: Any,
     tokenizer_name_or_path: str,
     tokenizer_revision: str | None,
+    tokenizer_revision_effective: str | None = None,
     dataset: str,
     instance: str,
     method: str,
     model_id: str,
+    model_revision: str | None = None,
+    behavior_artifact_name: str = "",
+    behavior_artifact_sha256: str = "",
+    attribution_artifact_name: str = "",
+    attribution_artifact_sha256: str = "",
     top_k: int = 5,
     max_neighbor_distance: int = 8,
-    max_control_distance_gap: int = 2,
+    max_control_distance_gap: int = CONFIRMATORY_CONTROL_DISTANCE_CALIPER,
     selection_seed: int = 42,
 ) -> CaseBuildResult:
     """Build one case for each eligible unique whole word in the top-k set."""
@@ -225,6 +238,98 @@ def build_causal_highlight_cases(
         return _single_issue(
             "attribution_model_mismatch", source_index=source_index, row_id=row_id
         )
+    if row.get("__model_id") not in (None, "", model_id):
+        return _single_issue(
+            "behavior_model_mismatch", source_index=source_index, row_id=row_id
+        )
+    attribution_revision_requested = attribution.get("model_revision_requested")
+    attribution_revision_effective = attribution.get("model_revision_effective")
+    if (
+        model_revision is not None
+        and attribution_revision_requested not in (None, "", model_revision)
+    ):
+        return _single_issue(
+            "attribution_model_revision_mismatch",
+            source_index=source_index,
+            row_id=row_id,
+        )
+    behavior_revision_effective = row.get("__model_revision_effective")
+    behavior_revision_requested = row.get("__model_revision_requested")
+    if (
+        model_revision is not None
+        and behavior_revision_requested not in (None, "", model_revision)
+    ):
+        return _single_issue(
+            "behavior_model_revision_mismatch",
+            source_index=source_index,
+            row_id=row_id,
+        )
+    if (
+        attribution_revision_effective not in (None, "")
+        and behavior_revision_effective not in (None, "")
+        and str(attribution_revision_effective) != str(behavior_revision_effective)
+    ):
+        return _single_issue(
+            "behavior_attribution_revision_mismatch",
+            source_index=source_index,
+            row_id=row_id,
+        )
+    target_metadata = attribution.get("target")
+    if not isinstance(target_metadata, Mapping):
+        target_metadata = {}
+    attribution_tokenization = attribution.get("tokenization")
+    if not isinstance(attribution_tokenization, Mapping):
+        attribution_tokenization = {}
+    attribution_tokenizer_requested = attribution_tokenization.get(
+        "revision_requested"
+    )
+    attribution_tokenizer_effective = attribution_tokenization.get(
+        "revision_effective"
+    )
+    behavior_tokenizer_requested = row.get("__tokenizer_revision_requested")
+    behavior_tokenizer_effective = row.get("__tokenizer_revision_effective")
+    if (
+        tokenizer_revision is not None
+        and attribution_tokenizer_requested not in (None, "", tokenizer_revision)
+    ):
+        return _single_issue(
+            "attribution_tokenizer_revision_mismatch",
+            source_index=source_index,
+            row_id=row_id,
+        )
+    if (
+        tokenizer_revision is not None
+        and behavior_tokenizer_requested not in (None, "", tokenizer_revision)
+    ):
+        return _single_issue(
+            "behavior_tokenizer_revision_mismatch",
+            source_index=source_index,
+            row_id=row_id,
+        )
+    if (
+        tokenizer_revision_effective not in (None, "")
+        and attribution_tokenizer_effective not in (
+            None,
+            "",
+            tokenizer_revision_effective,
+        )
+    ):
+        return _single_issue(
+            "builder_attribution_tokenizer_revision_mismatch",
+            source_index=source_index,
+            row_id=row_id,
+        )
+    if (
+        attribution_tokenizer_effective not in (None, "")
+        and behavior_tokenizer_effective not in (None, "")
+        and str(attribution_tokenizer_effective)
+        != str(behavior_tokenizer_effective)
+    ):
+        return _single_issue(
+            "behavior_attribution_tokenizer_revision_mismatch",
+            source_index=source_index,
+            row_id=row_id,
+        )
 
     try:
         add_special_tokens = attribution_add_special_tokens(attribution)
@@ -248,6 +353,15 @@ def build_causal_highlight_cases(
         )
     top = parsed_attributions[:top_k]
     top_indices = {item.index for item in top}
+    top_k_attribution = [
+        {
+            "rank": rank,
+            "index": item.index,
+            "token": item.token,
+            "score": item.score,
+        }
+        for rank, item in enumerate(top, start=1)
+    ]
 
     context_answer_spans = find_all_case_insensitive(context, receiver_answer)
     if not context_answer_spans:
@@ -327,6 +441,23 @@ def build_causal_highlight_cases(
         return _single_issue(
             "answer_first_tokens_not_distinct", source_index=source_index, row_id=row_id
         )
+    if method == "mi":
+        selected_target = target_metadata.get("head_selection_target_token_id")
+        alternative_target = target_metadata.get(
+            "head_selection_alternative_token_id"
+        )
+        if selected_target not in (None, "", receiver_first_id):
+            return _single_issue(
+                "mi_head_receiver_token_mismatch",
+                source_index=source_index,
+                row_id=row_id,
+            )
+        if alternative_target not in (None, "", donor_first_id):
+            return _single_issue(
+                "mi_head_donor_token_mismatch",
+                source_index=source_index,
+                row_id=row_id,
+            )
 
     try:
         words = word_token_spans(receiver_prompt, receiver_encoded)
@@ -507,6 +638,7 @@ def build_causal_highlight_cases(
                 "category_label_source": "deterministic_heuristic_pending_manual_review",
                 "semantic_category_review": "pending",
                 "donor_fluency_review": "pending",
+                "control_match_review": "pending",
                 "highlight": {
                     "rank": rank,
                     "score": item.score,
@@ -515,6 +647,9 @@ def build_causal_highlight_cases(
                     "region": highlight.region,
                     "lexical_class": highlight.lexical_class,
                     "distance_to_gold": highlight.distance_to_gold,
+                    "nearest_gold_occurrence": highlight.nearest_gold_occurrence,
+                    "side_of_gold": highlight.side_of_gold,
+                    "target_token_index": item.index,
                 },
                 "control": {
                     "control_id": "matched_control_0",
@@ -523,12 +658,35 @@ def build_causal_highlight_cases(
                     "region": control.region,
                     "lexical_class": control.lexical_class,
                     "distance_to_gold": control.distance_to_gold,
+                    "nearest_gold_occurrence": control.nearest_gold_occurrence,
+                    "side_of_gold": control.side_of_gold,
+                    "signed_distance_gap": (
+                        control.distance_to_gold - highlight.distance_to_gold
+                    ),
+                    "absolute_distance_gap": abs(
+                        control.distance_to_gold - highlight.distance_to_gold
+                    ),
                 },
                 "review_note": "Confirm category, POS/entity comparability, and donor fluency before approval.",
             },
             "provenance": {
-                "protocol_version": "causal_highlight_patch_v2",
+                "protocol_version": CONFIRMATORY_PROTOCOL_VERSION,
                 "dataset": dataset,
+                "base_dataset": str(row.get("__base", "")),
+                "base_dataset_display": str(row.get("__base_display", "")),
+                "dataset_repo_id": str(row.get("__dataset_repo_id", "")),
+                "dataset_revision_requested": str(
+                    row.get("__dataset_revision_requested", "")
+                ),
+                "dataset_revision_effective": str(
+                    row.get("__dataset_revision_effective", "")
+                ),
+                "dataset_source_filename": str(
+                    row.get("__dataset_source_filename", "")
+                ),
+                "dataset_source_sha256": str(
+                    row.get("__dataset_source_sha256", "")
+                ),
                 "instance": instance,
                 "source_index": source_index,
                 "row_id": row_id,
@@ -538,14 +696,58 @@ def build_causal_highlight_cases(
                     attribution.get("model_id", model_id)
                 ),
                 "attribution_method": method,
+                "behavior_artifact_name": behavior_artifact_name,
+                "behavior_artifact_sha256": behavior_artifact_sha256,
+                "attribution_artifact_name": attribution_artifact_name,
+                "attribution_artifact_sha256": attribution_artifact_sha256,
+                "model_revision_requested": str(
+                    attribution_revision_requested or ""
+                ),
+                "model_revision_effective": str(
+                    attribution_revision_effective or ""
+                ),
+                "builder_model_revision_requested": str(model_revision or ""),
+                "behavior_model_revision_requested": str(
+                    behavior_revision_requested or ""
+                ),
+                "behavior_model_revision_effective": str(
+                    behavior_revision_effective or ""
+                ),
+                "tokenizer_revision_requested": str(
+                    attribution_tokenizer_requested or ""
+                ),
+                "tokenizer_revision_effective": str(
+                    attribution_tokenizer_effective or ""
+                ),
+                "builder_tokenizer_revision_requested": str(
+                    tokenizer_revision or ""
+                ),
+                "builder_tokenizer_revision_effective": str(
+                    tokenizer_revision_effective or ""
+                ),
+                "behavior_tokenizer_revision_requested": str(
+                    behavior_tokenizer_requested or ""
+                ),
+                "behavior_tokenizer_revision_effective": str(
+                    behavior_tokenizer_effective or ""
+                ),
+                "explanation": {
+                    "schema_version": attribution.get("schema_version"),
+                    "method": method,
+                    "target": dict(target_metadata),
+                    "target_rank": rank,
+                    "target_score": item.score,
+                },
                 "top_k": top_k,
+                "top_k_indices": [item.index for item in top],
+                "top_k_attribution": top_k_attribution,
                 "receiver_prompt_sha256": prompt_sha256(receiver_prompt),
                 "donor_prompt_sha256": prompt_sha256(donor_prompt),
                 "donor_construction": "replace_all_lexical_context_answer_occurrences_with_memory_answer",
                 "replacement_count": replacement_count,
                 "gold_occurrence": occurrence,
                 "donor_gold_char_span": list(donor_gold_char),
-                "control_rule": "same_width_region_lexical_class_equal_prefix_divergence",
+                "control_rule": CONFIRMATORY_CONTROL_RULE,
                 "max_neighbor_distance": max_neighbor_distance,
                 "max_control_distance_gap": max_control_distance_gap,
                 "selection_seed": selection_seed,
@@ -570,13 +772,19 @@ def build_cases_from_aligned_records(
     tokenizer: Any,
     tokenizer_name_or_path: str,
     tokenizer_revision: str | None,
+    tokenizer_revision_effective: str | None = None,
     dataset: str,
     instance: str,
     method: str,
     model_id: str,
+    model_revision: str | None = None,
+    behavior_artifact_name: str = "",
+    behavior_artifact_sha256: str = "",
+    attribution_artifact_name: str = "",
+    attribution_artifact_sha256: str = "",
     top_k: int = 5,
     max_neighbor_distance: int = 8,
-    max_control_distance_gap: int = 2,
+    max_control_distance_gap: int = CONFIRMATORY_CONTROL_DISTANCE_CALIPER,
     selection_seed: int = 42,
     max_cases: int = 0,
 ) -> CaseBuildResult:
@@ -588,10 +796,16 @@ def build_cases_from_aligned_records(
             tokenizer=tokenizer,
             tokenizer_name_or_path=tokenizer_name_or_path,
             tokenizer_revision=tokenizer_revision,
+            tokenizer_revision_effective=tokenizer_revision_effective,
             dataset=dataset,
             instance=instance,
             method=method,
             model_id=model_id,
+            model_revision=model_revision,
+            behavior_artifact_name=behavior_artifact_name,
+            behavior_artifact_sha256=behavior_artifact_sha256,
+            attribution_artifact_name=attribution_artifact_name,
+            attribution_artifact_sha256=attribution_artifact_sha256,
             top_k=top_k,
             max_neighbor_distance=max_neighbor_distance,
             max_control_distance_gap=max_control_distance_gap,

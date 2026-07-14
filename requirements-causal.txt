@@ -1,0 +1,12 @@
+# Minimal CPU/CUDA/MPS environment for causal_evaluation.
+# This intentionally omits Captum, bitsandbytes, circuitsvis and MI-only extras.
+torch>=2.6
+transformers>=4.43
+accelerate>=0.33
+pandas>=2.1
+numpy>=1.26
+tqdm>=4.66
+huggingface_hub>=0.23
+tokenizers>=0.15
+sentencepiece>=0.1.99
+pytest>=8

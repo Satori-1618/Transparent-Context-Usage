@@ -124,6 +124,77 @@ def test_control_matches_equal_exposure_width_region_and_lexical_class() -> None
     assert selected.control.prefix_divergence_count == highlight.prefix_divergence_count == 1
 
 
+def test_exact_opposite_side_control_is_rejected() -> None:
+    receiver_ids = list(range(12))
+    donor_ids = list(receiver_ids)
+    donor_ids[1] = 99
+    divergences = (1,)
+    gold_spans = ((7,),)
+    highlight = make_word_candidate(
+        WordSpan("highlight", (10, 19), (4,)),
+        region="context",
+        gold_spans=gold_spans,
+        divergences=divergences,
+    )
+    exact = make_word_candidate(
+        WordSpan("control", (20, 27), (10,)),
+        region="context",
+        gold_spans=gold_spans,
+        divergences=divergences,
+    )
+    selected = select_matched_control(
+        highlight,
+        [highlight, exact],
+        receiver_ids=receiver_ids,
+        donor_ids=donor_ids,
+        divergences=divergences,
+        gold_indices={7},
+        top_k_indices={4},
+        max_distance_gap=0,
+        selection_seed=42,
+        case_key="exact",
+    )
+
+    assert selected.control is None
+    assert selected.rejection_counts["gold_side_mismatch"] == 1
+
+
+def test_control_rejects_equal_distance_to_a_different_gold_occurrence() -> None:
+    receiver_ids = list(range(12))
+    donor_ids = list(receiver_ids)
+    donor_ids[1] = 99
+    divergences = (1,)
+    gold_spans = ((1,), (7,))
+    highlight = make_word_candidate(
+        WordSpan("highlight", (10, 19), (3,)),
+        region="context",
+        gold_spans=gold_spans,
+        divergences=divergences,
+    )
+    opposite_occurrence = make_word_candidate(
+        WordSpan("control", (20, 27), (9,)),
+        region="context",
+        gold_spans=gold_spans,
+        divergences=divergences,
+    )
+
+    selected = select_matched_control(
+        highlight,
+        [highlight, opposite_occurrence],
+        receiver_ids=receiver_ids,
+        donor_ids=donor_ids,
+        divergences=divergences,
+        gold_indices={1, 7},
+        top_k_indices={3},
+        max_distance_gap=0,
+        selection_seed=42,
+        case_key="same-occurrence",
+    )
+
+    assert selected.control is None
+    assert selected.rejection_counts["gold_occurrence_mismatch"] == 1
+
+
 def _fixture() -> tuple[WordTokenizer, dict[str, str], dict[str, object]]:
     tokenizer = WordTokenizer()
     row = {
@@ -209,6 +280,9 @@ def test_builder_assigns_generic_and_question_focus_before_manual_review() -> No
             method="attn",
             model_id="test/model",
             top_k=1,
+            # This fixture isolates category assignment; exact-distance
+            # control behavior is tested separately above.
+            max_control_distance_gap=2,
         )
         assert len(result.cases) == 1
         observed[token] = result.cases[0]["category"]
